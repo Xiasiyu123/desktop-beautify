@@ -16,7 +16,7 @@ final class WallpaperWindow: NSWindow {
         isOpaque = true
         backgroundColor = .black
         hasShadow = false
-        contentView = NSView(frame: screen.frame)
+        contentView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
     }
     func show(url: URL) {
         player?.pause(); player = nil; looper = nil
@@ -66,7 +66,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
         rebuild()
-        if let p = UserDefaults.standard.string(forKey: key) { apply(URL(fileURLWithPath: p)) }
         // 低功耗：被遮挡/锁屏/低电量模式自动暂停解码
         NotificationCenter.default.addObserver(self, selector: #selector(powerChanged), name: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
