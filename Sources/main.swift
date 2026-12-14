@@ -5,8 +5,7 @@ import AVFoundation
 let pinLevel = NSWindow.Level(rawValue: -2147483604)
 
 final class WallpaperWindow: NSWindow {
-    private var player: AVQueuePlayer?
-    private var looper: AVPlayerLooper?
+    private var player: AVPlayer?
     private var imageView: NSImageView?
     init(screen: NSScreen) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -19,15 +18,17 @@ final class WallpaperWindow: NSWindow {
         contentView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
     }
     func show(url: URL) {
-        player?.pause(); player = nil; looper = nil
+        player?.pause(); player = nil
         contentView?.subviews.forEach { $0.removeFromSuperview() }
         let ext = url.pathExtension.lowercased()
         if ["mp4","mov","m4v"].contains(ext) {
             let item = AVPlayerItem(url: url)
-            let q = AVQueuePlayer()
+            let q = AVPlayer(playerItem: item)
             q.isMuted = true
-            looper = AVPlayerLooper(player: q, templateItem: item)
             player = q
+            NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak q] _ in
+                q?.seek(to: .zero); q?.play()
+            }
             let layer = AVPlayerLayer(player: q)
             layer.frame = contentView!.bounds
             layer.videoGravity = .resizeAspectFill
