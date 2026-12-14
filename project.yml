@@ -6,7 +6,7 @@ targets:
     type: application
     platform: macOS
     deploymentTarget: "13.0"
-    sources: [Sources]
+    sources: [Sources/App.swift, Sources/Features.swift]
     resources: [Assets.xcassets]
     settings:
       base:
