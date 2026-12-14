@@ -7,6 +7,7 @@ targets:
     platform: macOS
     deploymentTarget: "13.0"
     sources: [Sources]
+    resources: [Assets.xcassets]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.desktopbeautify.app
@@ -14,3 +15,4 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSUIElement: YES
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
