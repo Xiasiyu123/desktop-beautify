@@ -98,7 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func wake() { if !paused { setAllPaused(false) } }
 }
 
+// 全局强引用，防止代理被释放导致闪退
+let retainedDelegate = AppDelegate()
 let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+app.delegate = retainedDelegate
+withExtendedLifetime(retainedDelegate) { app.run() }
