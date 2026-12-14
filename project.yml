@@ -1,0 +1,16 @@
+name: DesktopBeautify
+options:
+  bundleIdPrefix: dev.desktopbeautify
+targets:
+  DesktopBeautify:
+    type: application
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.desktopbeautify.app
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
