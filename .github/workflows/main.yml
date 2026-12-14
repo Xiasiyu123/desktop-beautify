@@ -1,0 +1,22 @@
+name: 编译桌面美化
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 xcodegen
+        run: brew install xcodegen
+      - name: 生成工程
+        run: xcodegen generate
+      - name: 编译通用版
+        run: xcodebuild -project DesktopBeautify.xcodeproj -scheme DesktopBeautify -configuration Release -derivedDataPath /tmp/dd ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: 签名打包
+        run: |
+          APP=/tmp/dd/Build/Products/Release/DesktopBeautify.app
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --keepParent "$APP" DesktopBeautify.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DesktopBeautify
+          path: DesktopBeautify.zip
