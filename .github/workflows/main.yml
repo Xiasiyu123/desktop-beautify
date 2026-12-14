@@ -7,6 +7,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: 安装 xcodegen
         run: brew install xcodegen
+        - name: 生成图标
+  run: |
+    mkdir -p Assets.xcassets/AppIcon.appiconset
+    base64 -d icon.b64 > /tmp/icon.png
+    for s in 16 32 128 256 512; do sips -z $s $s /tmp/icon.png --out Assets.xcassets/AppIcon.appiconset/icon_${s}.png >/dev/null; done
+    cat > Assets.xcassets/Contents.json <<'JSON'
+    {"info":{"author":"xcode","version":1}}
+    JSON
+    cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
+    {"images":[{"filename":"icon_16.png","idiom":"mac","scale":"1x","size":"16x16"},{"filename":"icon_32.png","idiom":"mac","scale":"2x","size":"16x16"},{"filename":"icon_32.png","idiom":"mac","scale":"1x","size":"32x32"},{"filename":"icon_128.png","idiom":"mac","scale":"1x","size":"128x128"},{"filename":"icon_256.png","idiom":"mac","scale":"2x","size":"128x128"},{"filename":"icon_256.png","idiom":"mac","scale":"1x","size":"256x256"},{"filename":"icon_512.png","idiom":"mac","scale":"2x","size":"256x256"},{"filename":"icon_512.png","idiom":"mac","scale":"1x","size":"512x512"}],"info":{"author":"xcode","version":1}}
+    JSON
       - name: 生成工程
         run: xcodegen generate
       - name: 编译通用版
