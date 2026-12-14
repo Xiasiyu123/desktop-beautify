@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 
 // 桌面美化：只做动态壁纸。贴壁层级借鉴开源项目 Gesso（MIT，zhanglun/gesso）。
-let pinLevel = NSWindow.Level(rawValue: -2147483604)
+let pinLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
 
 final class WallpaperWindow: NSWindow {
     private var player: AVPlayer?
@@ -15,6 +15,8 @@ final class WallpaperWindow: NSWindow {
         isOpaque = true
         backgroundColor = .black
         hasShadow = false
+        isReleasedWhenClosed = false
+        animationBehavior = .none
         contentView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
     }
     func show(url: URL) {
@@ -98,8 +100,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func wake() { if !paused { setAllPaused(false) } }
 }
 
-// 全局强引用，防止代理被释放导致闪退
-let retainedDelegate = AppDelegate()
-let app = NSApplication.shared
-app.delegate = retainedDelegate
-withExtendedLifetime(retainedDelegate) { app.run() }
+@main
+struct DesktopBeautifyApp {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}
