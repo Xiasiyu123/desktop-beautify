@@ -1,5 +1,7 @@
 # 桌面美化（DesktopBeautify）
 
+> 来源：本项目贴壁层级技术借鉴开源项目 [zhanglun/gesso](https://github.com/zhanglun/gesso)（MIT 协议），原始链接：https://github.com/zhanglun/gesso
+
 只做一件事：把视频/图片设为 macOS 动态桌面壁纸，极低功耗。
 
 ## 功能
