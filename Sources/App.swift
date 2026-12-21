@@ -475,63 +475,84 @@ enum Updater {
 }
 
 final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
+    // 多通道并行竞速：所有下载地址同时下，谁先下完用谁，其余取消。
+    // 单通道排队时某个镜像慢就会一直卡在进度条开头。
     private var urls: [String]
     private var progress: (Double) -> Void
     private var completion: (URL?) -> Void
     private var session: URLSession?
+    private var finished = false
+    private var failures = 0
+    private var bestProgress: Double = 0
     init(urls: [String], progress: @escaping (Double) -> Void,
          completion: @escaping (URL?) -> Void) {
         self.urls = urls
         self.progress = progress
         self.completion = completion
     }
-    private var cancelled = false
     func cancel() {
-        cancelled = true
+        finished = true
         session?.invalidateAndCancel()
         session = nil
     }
     func start() {
-        guard let first = urls.first, let url = URL(string: first) else {
+        let valid = urls.compactMap { URL(string: $0) }
+        guard !valid.isEmpty else {
             completion(nil); return
         }
+        urls = valid.map { $0.absoluteString }
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
         self.session = session
-        session.downloadTask(with: url).resume()
+        for url in valid {
+            session.downloadTask(with: url).resume()
+        }
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        if totalBytesExpectedToWrite > 0 {
-            progress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        guard !finished, totalBytesExpectedToWrite > 0 else { return }
+        let value = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        if value > bestProgress {
+            bestProgress = value
+            progress(value)
         }
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        guard !finished else { return }
+        // 校验真是 zip 包：有些镜像会返回一小段错误页面，冒充下载成功
+        let size = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? NSNumber)??.int64Value ?? 0
+        let head = (try? FileHandle(forReadingFrom: location).readData(ofLength: 2)) ?? Data()
+        guard size > 100_000, head == Data([0x50, 0x4B]) else {
+            registerFailure()
+            return
+        }
+        finished = true
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("HuangeBizhi-update.zip")
         try? FileManager.default.removeItem(at: dest)
         do {
             try FileManager.default.moveItem(at: location, to: dest)
-            session.finishTasksAndInvalidate()
+            session.invalidateAndCancel()
+            self.session = nil
             completion(dest)
         } catch {
-            retry()
+            finished = false
+            registerFailure()
         }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        if error != nil { retry() }
+        if error != nil { registerFailure() }
     }
-    private func retry() {
-        if cancelled { return }
-        session?.invalidateAndCancel()
-        session = nil
-        urls = Array(urls.dropFirst())
-        if urls.isEmpty {
+    private func registerFailure() {
+        guard !finished else { return }
+        failures += 1
+        if failures >= urls.count {
+            finished = true
+            session?.invalidateAndCancel()
+            session = nil
             completion(nil)
-        } else {
-            start()
         }
     }
 }
