@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 
-// 桌面美化：只做动态壁纸。贴壁层级借鉴开源项目 Gesso（MIT，zhanglun/gesso）。
+// 换个壁纸：只做动态壁纸。贴壁层级借鉴开源项目 Gesso（MIT，zhanglun/gesso）。
 let pinLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
 
 final class WallpaperWindow: NSWindow {
@@ -182,10 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: "桌面美化")
+        statusItem.button?.image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: "换个壁纸")
         let menu = NSMenu()
         menu.addItem(withTitle: "选择动态壁纸（视频/图片）…", action: #selector(pick), keyEquivalent: "")
         menu.addItem(withTitle: "暂停 / 继续", action: #selector(toggle), keyEquivalent: "")
+        menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdateManual), keyEquivalent: "")
         menu.addItem(withTitle: "恢复系统壁纸", action: #selector(clear), keyEquivalent: "")
         menu.addItem(.separator())
         // 后续功能接口：在 Features 注册表里加模块，菜单自动出现
@@ -202,6 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(rebuild), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // 切换应用/桌面时把壁纸窗口重新钉回桌面层，防系统壁纸闪出来
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(repin), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(repin), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        checkUpdateDaily()
+    }
+    @objc func repin() {
+        windows.forEach { $0.orderFrontRegardless() }
     }
     @objc func rebuild() {
         windows.forEach { $0.close() }
@@ -209,7 +217,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windows.forEach { $0.orderFrontRegardless() }
         if let p = UserDefaults.standard.string(forKey: key) { apply(URL(fileURLWithPath: p)) }
     }
-    func apply(_ url: URL) { windows.forEach { $0.show(url: url) }; setAllPaused(paused) }
+    func apply(_ url: URL) {
+        windows.forEach { $0.show(url: url) }
+        setAllPaused(paused)
+        syncSystemDesktopPicture(url)
+    }
+    // 把系统桌面图片同步成壁纸首帧：切换应用/桌面时系统会先露出桌面图片，
+    // 同步成首帧后露出的和视频画面一致，不再闪黑屏（借鉴 MotionWall 的做法）。
+    func syncSystemDesktopPicture(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ["mp4","mov","m4v"].contains(ext) {
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+                guard let image else { return }
+                DispatchQueue.main.async {
+                    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("换个壁纸", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let file = dir.appendingPathComponent("poster.jpg")
+                    let rep = NSBitmapImageRep(cgImage: image)
+                    if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) {
+                        try? data.write(to: file)
+                        self.setDesktopPicture(file)
+                    }
+                }
+            }
+        } else {
+            setDesktopPicture(url)
+        }
+    }
+    func setDesktopPicture(_ url: URL) {
+        for screen in NSScreen.screens {
+            try? NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [:])
+        }
+    }
     func setAllPaused(_ p: Bool) { windows.forEach { $0.setPaused(p) } }
     @objc func pick() {
         let panel = NSOpenPanel()
@@ -222,6 +265,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func clear() { UserDefaults.standard.removeObject(forKey: key); windows.forEach { $0.orderOut(nil) } }
     @objc func runFeature(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { FeatureRegistry.run(id: id) }
+    }
+    // 每天首次打开检查一次：有新版才弹窗，没更新不打扰；不再提醒只对当前版本有效
+    func checkUpdateDaily() {
+        let today = ISO8601DateFormatter().string(from: Date()).prefix(10)
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: "lastUpdateCheckDay") != String(today) else { return }
+        defaults.set(String(today), forKey: "lastUpdateCheckDay")
+        Updater.fetch { [weak self] info in
+            guard let self = self, let info,
+                  Updater.isNewer(info.version, than: Updater.currentVersion),
+                  defaults.string(forKey: "ignoredUpdateVersion") != info.version else { return }
+            self.showUpdateAlert(info, allowIgnore: true)
+        }
+    }
+    @objc func checkUpdateManual() {
+        Updater.fetch { [weak self] info in
+            guard let self = self else { return }
+            guard let info else {
+                self.simpleAlert("检查更新失败", "连不上更新通道，稍后再试。")
+                return
+            }
+            if Updater.isNewer(info.version, than: Updater.currentVersion) {
+                self.showUpdateAlert(info, allowIgnore: false)
+            } else {
+                self.simpleAlert("已是最新版", "当前版本 \(Updater.currentVersion)，没有新版。")
+            }
+        }
+    }
+    func showUpdateAlert(_ info: UpdateInfo, allowIgnore: Bool) {
+        let alert = NSAlert()
+        alert.messageText = "换个壁纸有新版 \(info.version)"
+        alert.informativeText = info.notes.isEmpty ? "点「立即更新」在软件内完成更新。" : info.notes
+        alert.addButton(withTitle: "立即更新")
+        alert.addButton(withTitle: "以后再说")
+        if allowIgnore { alert.addButton(withTitle: "不再提醒") }
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            downloadAndInstall(info)
+        } else if allowIgnore && response == .alertThirdButtonReturn {
+            UserDefaults.standard.set(info.version, forKey: "ignoredUpdateVersion")
+        }
+    }
+    var downloader: UpdateDownloader?
+    func downloadAndInstall(_ info: UpdateInfo) {
+        let alert = NSAlert()
+        alert.messageText = "正在下载更新…"
+        alert.informativeText = "下载完成后自动安装并重新打开。"
+        let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 260, height: 16))
+        bar.isIndeterminate = false
+        bar.minValue = 0
+        bar.maxValue = 1
+        alert.accessoryView = bar
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        // 先开始下载再弹窗，弹窗期间进度条照常刷新
+        downloader = UpdateDownloader(urls: info.downloads, progress: { value in
+            bar.doubleValue = value
+        }, completion: { [weak self] file in
+            NSApp.stopModal()
+            guard let self = self else { return }
+            self.downloader = nil
+            guard let file else {
+                self.simpleAlert("下载更新失败", "几个下载通道都没成功，稍后再试。")
+                return
+            }
+            self.installUpdate(zip: file)
+        })
+        downloader?.start()
+        _ = alert.runModal()
+        // 点了取消且下载还没完成：停掉
+        if let downloader = downloader {
+            downloader.cancel()
+            self.downloader = nil
+        }
+    }
+    func installUpdate(zip: URL) {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("HuangeBizhi-install", isDirectory: true)
+        try? fm.removeItem(at: work)
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        func run(_ path: String, _ args: [String]) -> Bool {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: path)
+            p.arguments = args
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            guard (try? p.run()) != nil else { return false }
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        }
+        guard run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path]),
+              let newApp = (try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil))?
+                .first(where: { $0.pathExtension == "app" }) else {
+            simpleAlert("安装更新失败", "更新包解不开，旧版还能继续用。")
+            return
+        }
+        // 签名问题一并解决：清下载拦截标记 + 本地重新签名
+        _ = run("/usr/bin/xattr", ["-cr", newApp.path])
+        _ = run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", newApp.path])
+        let current = URL(fileURLWithPath: Bundle.main.bundlePath)
+        let dest = current.deletingLastPathComponent().appendingPathComponent("换个壁纸.app")
+        let backup = work.appendingPathComponent("old.app")
+        do {
+            if fm.fileExists(atPath: dest.path) {
+                try fm.moveItem(at: dest, to: backup)
+            }
+            try fm.moveItem(at: newApp, to: dest)
+        } catch {
+            // 失败把旧版放回去
+            if !fm.fileExists(atPath: dest.path), fm.fileExists(atPath: backup.path) {
+                try? fm.moveItem(at: backup, to: dest)
+            }
+            simpleAlert("安装更新失败", "替换软件失败（可能没权限写这个文件夹），旧版还能继续用。")
+            return
+        }
+        NSWorkspace.shared.open(dest)
+        NSApp.terminate(nil)
+    }
+    func simpleAlert(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
     @objc func powerChanged() { if ProcessInfo.processInfo.isLowPowerModeEnabled { setAllPaused(true) } else if !paused { setAllPaused(false) } }
     @objc func sleep() { setAllPaused(true) }
@@ -237,5 +406,127 @@ struct DesktopBeautifyApp {
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
+    }
+}
+
+// MARK: - 软件内更新
+// 更新通道：仓库根目录 update-notes.json（多通道镜像，国内优先 gh-proxy），
+// 安装包放固定 Release latest。下载走软件自身网络不带下载拦截标记，
+// 安装时再清隔离标记 + 本地重签名，不会再弹「已损坏」。
+struct UpdateInfo {
+    let version: String
+    let notes: String
+    let downloads: [String]
+}
+
+enum Updater {
+    static let noteURLs = [
+        "https://gh-proxy.com/https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json",
+        "https://cdn.jsdelivr.net/gh/Xiasiyu123/desktop-beautify@main/update-notes.json",
+        "https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json",
+    ]
+    static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+    static func isNewer(_ remote: String, than local: String) -> Bool {
+        let r = remote.split(separator: ".").map { Int($0) ?? 0 }
+        let l = local.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(r.count, l.count) {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+    static func fetch(completion: @escaping (UpdateInfo?) -> Void) {
+        fetch(from: noteURLs, completion: completion)
+    }
+    private static func fetch(from urls: [String], completion: @escaping (UpdateInfo?) -> Void) {
+        guard let first = urls.first, let url = URL(string: first) else {
+            completion(nil); return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            var info: UpdateInfo? = nil
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let version = obj["version"] as? String,
+               let downloads = obj["downloads"] as? [String], !downloads.isEmpty {
+                info = UpdateInfo(version: version,
+                                  notes: obj["notes"] as? String ?? "",
+                                  downloads: downloads)
+            }
+            DispatchQueue.main.async {
+                if let info {
+                    completion(info)
+                } else {
+                    fetch(from: Array(urls.dropFirst()), completion: completion)
+                }
+            }
+        }.resume()
+    }
+}
+
+final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
+    private var urls: [String]
+    private var progress: (Double) -> Void
+    private var completion: (URL?) -> Void
+    private var session: URLSession?
+    init(urls: [String], progress: @escaping (Double) -> Void,
+         completion: @escaping (URL?) -> Void) {
+        self.urls = urls
+        self.progress = progress
+        self.completion = completion
+    }
+    private var cancelled = false
+    func cancel() {
+        cancelled = true
+        session?.invalidateAndCancel()
+        session = nil
+    }
+    func start() {
+        guard let first = urls.first, let url = URL(string: first) else {
+            completion(nil); return
+        }
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        self.session = session
+        session.downloadTask(with: url).resume()
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesExpectedToWrite > 0 {
+            progress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        }
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HuangeBizhi-update.zip")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            session.finishTasksAndInvalidate()
+            completion(dest)
+        } catch {
+            retry()
+        }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if error != nil { retry() }
+    }
+    private func retry() {
+        if cancelled { return }
+        session?.invalidateAndCancel()
+        session = nil
+        urls = Array(urls.dropFirst())
+        if urls.isEmpty {
+            completion(nil)
+        } else {
+            start()
+        }
     }
 }
