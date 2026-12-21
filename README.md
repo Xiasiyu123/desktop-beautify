@@ -1,16 +1,16 @@
-# 桌面美化（DesktopBeautify）
+# 换个壁纸
 
-> 来源：本项目贴壁层级技术借鉴开源项目 [zhanglun/gesso](https://github.com/zhanglun/gesso)（MIT 协议），原始链接：https://github.com/zhanglun/gesso
-
-只做一件事：把视频/图片设为 macOS 动态桌面壁纸，极低功耗。
+只做一件事：把视频/图片设为 macOS 动态桌面壁纸，极低功耗。仅供自己使用，请勿传播。
 
 ## 功能
-- 菜单栏选择视频（mp4/mov）或图片做壁纸，循环播放、静音
+- 菜单栏选择视频（mp4/mov）或图片做壁纸，双播放器交叉淡化循环、静音，循环点不闪黑
+- 系统桌面图片自动同步成壁纸首帧，切换应用/桌面不闪黑屏
 - 壁纸在桌面图标下面，图标正常显示可点击
 - 低功耗：硬件解码；锁屏/熄屏/低电量模式自动暂停解码，不影响系统运行
 - 多显示器、记住上次壁纸、恢复系统壁纸
-- 预留功能接口（Sources/Features.swift），后续桌面美化功能注册即可
+- 软件内更新：每天首次打开检查，有新版才弹窗（带不再提醒），菜单里也可手动检查更新；更新包走固定 Release 通道，安装时自动清下载拦截标记并本地重签名
+- 预留功能接口（Sources/Features.swift），后续功能注册即可
 
 ## 说明
 贴壁层级技术借鉴开源项目 Gesso（MIT 协议，github.com/zhanglun/gesso）。
-未签名，首次打开被拦时终端运行：xattr -cr /Applications/DesktopBeautify.app
+首次安装从 Muse下载 文件夹拿包不带下载拦截标记；若从网页下载被拦，终端运行：xattr -cr /Applications/换个壁纸.app
