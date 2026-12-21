@@ -79,6 +79,8 @@ final class WallpaperWindow: NSWindow {
             }
             activeIndex = 0
             crossfading = false
+            // 预热第二个播放器的首帧，第一次循环接力时立刻有画面
+            players[1].preroll(atRate: 1) { _ in }
             asset.loadValuesAsynchronously(forKeys: ["duration"]) {
                 DispatchQueue.main.async {
                     guard gen == self.generation else { return }
@@ -129,12 +131,16 @@ final class WallpaperWindow: NSWindow {
         let nextIndex = 1 - activeIndex
         let nextPlayer = players[nextIndex]
         let nextLayer = playerLayers[nextIndex]
-        // 下一层置顶，从透明淡入；旧的在下面继续播到结尾
+        let oldLayer = playerLayers[oldIndex]
+        // 下一层放在旧层下面先播起来，再把旧层淡出露出它。
+        // 不能把没准备好首帧的播放层淡入盖在上面：那种层渲染出来是黑的，
+        // 播完就会黑屏。旧层淡出时下面就算还没出帧，露出的也是首帧垫底图。
         nextLayer.removeFromSuperlayer()
-        contentView?.layer?.addSublayer(nextLayer)
+        contentView?.layer?.insertSublayer(nextLayer, below: oldLayer)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        nextLayer.opacity = 0
+        nextLayer.opacity = 1
+        oldLayer.opacity = 1
         CATransaction.commit()
         nextPlayer.play()
         CATransaction.begin()
@@ -143,15 +149,14 @@ final class WallpaperWindow: NSWindow {
             guard let self = self, gen == self.generation, self.players.count == 2 else { return }
             let oldPlayer = self.players[oldIndex]
             oldPlayer.pause()
-            oldPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.playerLayers[oldIndex].opacity = 0
-            CATransaction.commit()
+            oldPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                // 预热下一轮的首帧，轮到它播时立刻有画面
+                oldPlayer.preroll(atRate: 1) { _ in }
+            }
             self.activeIndex = nextIndex
             self.crossfading = false
         }
-        nextLayer.opacity = 1
+        oldLayer.opacity = 0
         CATransaction.commit()
     }
     @objc private func itemEnded(_ note: Notification) {
