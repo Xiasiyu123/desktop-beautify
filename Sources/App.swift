@@ -5,8 +5,18 @@ import AVFoundation
 let pinLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
 
 final class WallpaperWindow: NSWindow {
-    private var player: AVQueuePlayer?
-    private var looper: AVPlayerLooper?
+    // 双播放器交叉淡化循环：AVPlayerLooper 在循环点会露出一帧黑屏闪一下，
+    // 改成视频快结束时第二个播放器从头播并淡入盖住第一个，循环点无黑帧。
+    // 两个视频层下面还垫一张视频首帧图，就算有空隙露出的也是首帧不是黑屏。
+    private var players: [AVPlayer] = []
+    private var playerLayers: [AVPlayerLayer] = []
+    private var activeIndex = 0
+    private var crossfading = false
+    private var durationSec: Double = 0
+    private var fadeSec: Double = 0.8
+    private var timer: Timer?
+    private var pausedFlag = false
+    private var generation = 0
     private var imageView: NSImageView?
     init(screen: NSScreen) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -20,31 +30,148 @@ final class WallpaperWindow: NSWindow {
         animationBehavior = .none
         contentView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
     }
+    deinit {
+        timer?.invalidate()
+        players.forEach { $0.pause() }
+    }
     func show(url: URL) {
-        looper?.disableLooping(); looper = nil
-        player?.pause(); player?.removeAllItems(); player = nil
+        generation += 1
+        let gen = generation
+        stopEngine()
         contentView?.subviews.forEach { $0.removeFromSuperview() }
+        contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
         let ext = url.pathExtension.lowercased()
         if ["mp4","mov","m4v"].contains(ext) {
-            let item = AVPlayerItem(url: url)
-            let q = AVQueuePlayer()
-            q.isMuted = true
-            q.actionAtItemEnd = .advance
-            looper = AVPlayerLooper(player: q, templateItem: item)
-            player = q
-            let layer = AVPlayerLayer(player: q)
-            layer.frame = contentView!.bounds
-            layer.videoGravity = .resizeAspectFill
             contentView!.wantsLayer = true
-            contentView!.layer?.addSublayer(layer)
-            q.play()
+            let bounds = contentView!.bounds
+            let asset = AVURLAsset(url: url)
+            // 首帧垫底图
+            let poster = CALayer()
+            poster.frame = bounds
+            poster.contentsGravity = .resizeAspectFill
+            poster.masksToBounds = true
+            contentView!.layer?.addSublayer(poster)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+                guard let image else { return }
+                DispatchQueue.main.async {
+                    if gen == self.generation { poster.contents = image }
+                }
+            }
+            // 双播放器
+            for i in 0..<2 {
+                let item = AVPlayerItem(asset: asset)
+                let player = AVPlayer(playerItem: item)
+                player.isMuted = true
+                player.actionAtItemEnd = .pause
+                let layer = AVPlayerLayer(player: player)
+                layer.frame = bounds
+                layer.videoGravity = .resizeAspectFill
+                layer.backgroundColor = NSColor.clear.cgColor
+                layer.opacity = i == 0 ? 1 : 0
+                contentView!.layer?.addSublayer(layer)
+                players.append(player)
+                playerLayers.append(layer)
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(itemEnded(_:)),
+                    name: .AVPlayerItemDidPlayToEndTime, object: item)
+            }
+            activeIndex = 0
+            crossfading = false
+            asset.loadValuesAsynchronously(forKeys: ["duration"]) {
+                DispatchQueue.main.async {
+                    guard gen == self.generation else { return }
+                    let seconds = CMTimeGetSeconds(asset.duration)
+                    if seconds.isFinite && seconds > 0 {
+                        self.durationSec = seconds
+                        self.fadeSec = min(0.8, max(0.15, seconds / 5))
+                    }
+                }
+            }
+            if !pausedFlag { players[0].play() }
+            let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
         } else if let img = NSImage(contentsOf: url) {
             let iv = NSImageView(frame: contentView!.bounds)
             iv.image = img; iv.imageScaling = .scaleProportionallyUpOrDown
             contentView!.addSubview(iv); imageView = iv
         }
     }
-    func setPaused(_ p: Bool) { p ? player?.pause() : player?.play() }
+    private func stopEngine() {
+        timer?.invalidate(); timer = nil
+        for player in players {
+            player.pause()
+            if let item = player.currentItem {
+                NotificationCenter.default.removeObserver(
+                    self, name: .AVPlayerItemDidPlayToEndTime, object: item)
+            }
+            player.replaceCurrentItem(with: nil)
+        }
+        players = []
+        playerLayers = []
+        durationSec = 0
+        crossfading = false
+    }
+    private func tick() {
+        guard !pausedFlag, !crossfading, players.count == 2, durationSec > 0 else { return }
+        let now = CMTimeGetSeconds(players[activeIndex].currentTime())
+        guard now.isFinite else { return }
+        if durationSec - now <= fadeSec + 0.05 {
+            startCrossfade()
+        }
+    }
+    private func startCrossfade() {
+        crossfading = true
+        let gen = generation
+        let oldIndex = activeIndex
+        let nextIndex = 1 - activeIndex
+        let nextPlayer = players[nextIndex]
+        let nextLayer = playerLayers[nextIndex]
+        // 下一层置顶，从透明淡入；旧的在下面继续播到结尾
+        nextLayer.removeFromSuperlayer()
+        contentView?.layer?.addSublayer(nextLayer)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nextLayer.opacity = 0
+        CATransaction.commit()
+        nextPlayer.play()
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(fadeSec)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self = self, gen == self.generation, self.players.count == 2 else { return }
+            let oldPlayer = self.players[oldIndex]
+            oldPlayer.pause()
+            oldPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.playerLayers[oldIndex].opacity = 0
+            CATransaction.commit()
+            self.activeIndex = nextIndex
+            self.crossfading = false
+        }
+        nextLayer.opacity = 1
+        CATransaction.commit()
+    }
+    @objc private func itemEnded(_ note: Notification) {
+        // 兜底：正常情况交叉淡化先发生；若某层播到结尾还没切走，直接从头播，
+        // 垫底首帧图保证这一瞬间露出的不是黑屏。
+        guard !crossfading, players.count == 2,
+              let item = note.object as? AVPlayerItem,
+              item === players[activeIndex].currentItem else { return }
+        players[activeIndex].seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        if !pausedFlag { players[activeIndex].play() }
+    }
+    func setPaused(_ p: Bool) {
+        pausedFlag = p
+        if p {
+            players.forEach { $0.pause() }
+        } else if players.count == 2 {
+            players[activeIndex].play()
+            if crossfading { players[1 - activeIndex].play() }
+        }
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
