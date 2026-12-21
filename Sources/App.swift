@@ -18,6 +18,10 @@ final class WallpaperWindow: NSWindow {
     private var pausedFlag = false
     private var generation = 0
     private var imageView: NSImageView?
+    private var currentURL: URL?
+    private var lastTime: Double = -1
+    private var stallTicks = 0
+    private var lastRestart = Date.distantPast
     init(screen: NSScreen) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         level = pinLevel
@@ -37,6 +41,9 @@ final class WallpaperWindow: NSWindow {
     func show(url: URL) {
         generation += 1
         let gen = generation
+        currentURL = url
+        lastTime = -1
+        stallTicks = 0
         stopEngine()
         contentView?.subviews.forEach { $0.removeFromSuperview() }
         contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
@@ -79,8 +86,6 @@ final class WallpaperWindow: NSWindow {
             }
             activeIndex = 0
             crossfading = false
-            // 预热第二个播放器的首帧，第一次循环接力时立刻有画面
-            players[1].preroll(atRate: 1) { _ in }
             asset.loadValuesAsynchronously(forKeys: ["duration"]) {
                 DispatchQueue.main.async {
                     guard gen == self.generation else { return }
@@ -117,9 +122,30 @@ final class WallpaperWindow: NSWindow {
         crossfading = false
     }
     private func tick() {
-        guard !pausedFlag, !crossfading, players.count == 2, durationSec > 0 else { return }
-        let now = CMTimeGetSeconds(players[activeIndex].currentTime())
+        guard !pausedFlag, players.count == 2 else { return }
+        let player = players[activeIndex]
+        let now = CMTimeGetSeconds(player.currentTime())
         guard now.isFinite else { return }
+        // 看门狗：没暂停却不动（静态壁纸）就拉起来；拉不起来就重建播放引擎
+        if !crossfading {
+            if player.rate == 0 {
+                if durationSec == 0 || now < durationSec - 0.2 { player.play() }
+            }
+            if abs(now - lastTime) < 0.001 {
+                stallTicks += 1
+                if stallTicks > 60, Date().timeIntervalSince(lastRestart) > 10,
+                   let url = currentURL {
+                    lastRestart = Date()
+                    stallTicks = 0
+                    show(url: url)
+                    return
+                }
+            } else {
+                stallTicks = 0
+            }
+            lastTime = now
+        }
+        guard !crossfading, durationSec > 0 else { return }
         if durationSec - now <= fadeSec + 0.05 {
             startCrossfade()
         }
