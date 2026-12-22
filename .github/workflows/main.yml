@@ -1,5 +1,8 @@
 name: 编译换个壁纸
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  workflow_dispatch
 permissions:
   contents: write
 jobs:
@@ -38,3 +41,15 @@ jobs:
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "换个壁纸最新版" --notes "软件内更新通道固定下载地址，仅供自己使用，请勿传播。"
           gh release upload latest HuangeBizhi.zip --clobber
+      - name: 发布到 jsdelivr 加速通道
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('update-notes.json'))['version'])")
+          cp HuangeBizhi.zip "/tmp/HuangeBizhi-$VERSION.zip"
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git checkout --orphan release-dist
+          git rm -rf . >/dev/null 2>&1 || true
+          cp "/tmp/HuangeBizhi-$VERSION.zip" .
+          git add "HuangeBizhi-$VERSION.zip"
+          git commit -m "发布 $VERSION 加速通道包"
+          git push -f origin release-dist
