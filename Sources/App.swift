@@ -263,47 +263,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     var downloader: UpdateDownloader?
+    var downloadPanel: NSPanel?
+    @objc func cancelDownload() {
+        downloader?.cancel()
+        downloader = nil
+        downloadPanel?.close()
+        downloadPanel = nil
+    }
     func downloadAndInstall(_ info: UpdateInfo) {
-        let alert = NSAlert()
-        alert.messageText = "正在下载更新…"
-        alert.informativeText = "下载完成后自动安装并重新打开。"
-        let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 260, height: 16))
+        // 不能用 runModal 弹窗等下载：模态期间主队列回调被饿死，
+        // 进度和完成回调永远送不到，界面一直卡在「准备下载」。
+        // 改用非模态小面板，下载回调正常刷新。
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 170),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "正在下载更新…"
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        let bar = NSProgressIndicator(frame: NSRect(x: 30, y: 80, width: 260, height: 16))
         bar.isIndeterminate = false
         bar.minValue = 0
         bar.maxValue = 1
         let label = NSTextField(labelWithString: "准备下载…")
-        label.frame = NSRect(x: 0, y: 22, width: 260, height: 16)
+        label.frame = NSRect(x: 30, y: 105, width: 260, height: 16)
         label.alignment = .center
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 42))
-        box.addSubview(bar)
-        box.addSubview(label)
-        alert.accessoryView = box
-        alert.addButton(withTitle: "取消")
+        let hint = NSTextField(labelWithString: "下载完成后自动安装并重新打开。")
+        hint.frame = NSRect(x: 30, y: 130, width: 260, height: 16)
+        hint.alignment = .center
+        hint.textColor = .secondaryLabelColor
+        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelDownload))
+        cancel.frame = NSRect(x: 110, y: 25, width: 100, height: 32)
+        cancel.bezelStyle = .rounded
+        panel.contentView?.addSubview(hint)
+        panel.contentView?.addSubview(label)
+        panel.contentView?.addSubview(bar)
+        panel.contentView?.addSubview(cancel)
+        panel.center()
+        downloadPanel = panel
         NSApp.activate(ignoringOtherApps: true)
-        // 先开始下载再弹窗，弹窗期间进度条照常刷新
+        panel.makeKeyAndOrderFront(nil)
         downloader = UpdateDownloader(urls: info.downloads, progress: { value, done, total, speed in
-            bar.doubleValue = value
-            let mb = { (b: Int64) in String(format: "%.1f MB", Double(b) / 1_048_576) }
-            label.stringValue = String(format: "%d%% · %@ / %@ · %@/s",
-                                       Int(value * 100), mb(done), mb(total),
-                                       mb(Int64(speed)))
-        }, completion: { [weak self] file in
-            NSApp.stopModal()
-            guard let self = self else { return }
-            self.downloader = nil
-            guard let file else {
-                self.simpleAlert("下载更新失败", "几个下载通道都没成功，稍后再试。")
-                return
+            DispatchQueue.main.async {
+                bar.doubleValue = value
+                let mb = { (b: Int64) in String(format: "%.1f MB", Double(b) / 1_048_576) }
+                label.stringValue = String(format: "%d%% · %@ / %@ · %@/s",
+                                           Int(value * 100), mb(done), mb(total),
+                                           mb(Int64(speed)))
             }
-            self.installUpdate(zip: file)
+        }, completion: { [weak self] file in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.downloadPanel?.close()
+                self.downloadPanel = nil
+                self.downloader = nil
+                guard let file else {
+                    self.simpleAlert("下载更新失败", "几个下载通道都没成功，稍后再试。")
+                    return
+                }
+                self.installUpdate(zip: file)
+            }
         })
         downloader?.start()
-        _ = alert.runModal()
-        // 点了取消且下载还没完成：停掉
-        if let downloader = downloader {
-            downloader.cancel()
-            self.downloader = nil
-        }
     }
     func installUpdate(zip: URL) {
         let fm = FileManager.default
@@ -466,7 +485,7 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
         }
         urls = valid.map { $0.absoluteString }
         startTime = Date()
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: OperationQueue())
         self.session = session
         for url in valid {
             session.downloadTask(with: url).resume()
