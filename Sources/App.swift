@@ -165,9 +165,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let p = UserDefaults.standard.string(forKey: key) { apply(URL(fileURLWithPath: p)) }
     }
     func apply(_ url: URL) {
-        windows.forEach { $0.show(url: url) }
-        setAllPaused(paused)
+        // 4K 高码率视频核显解码每轮循环都卡：首次自动优化成 1080p 缓存版再播
+        let ext = url.pathExtension.lowercased()
+        guard ["mp4","mov","m4v"].contains(ext) else {
+            windows.forEach { $0.show(url: url) }
+            setAllPaused(paused)
+            syncSystemDesktopPicture(url)
+            return
+        }
+        let asset = AVURLAsset(url: url)
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) {
+            DispatchQueue.main.async {
+                let track = asset.tracks(withMediaType: .video).first
+                let size = track?.naturalSize ?? .zero
+                if size.width <= 1920 {
+                    self.windows.forEach { $0.show(url: url) }
+                    self.setAllPaused(self.paused)
+                    self.syncSystemDesktopPicture(url)
+                } else {
+                    self.optimizeAndApply(url, asset: asset)
+                }
+            }
+        }
+    }
+    var optimizePanel: NSPanel?
+    func optimizeAndApply(_ url: URL, asset: AVURLAsset) {
+        let fm = FileManager.default
+        let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("换个壁纸/optimized", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let cache = dir.appendingPathComponent(
+            "\(url.deletingPathExtension().lastPathComponent)-\(fileSize)-1080p.mp4")
+        if fm.fileExists(atPath: cache.path) {
+            windows.forEach { $0.show(url: cache) }
+            setAllPaused(paused)
+            syncSystemDesktopPicture(cache)
+            return
+        }
+        guard let export = AVAssetExportSession(asset: asset,
+                                                presetName: AVAssetExportPreset1920x1080) else {
+            windows.forEach { $0.show(url: url) }
+            setAllPaused(paused)
+            syncSystemDesktopPicture(url)
+            return
+        }
+        // 先显示首帧静态图 + 优化进度，优化完自动切换动态壁纸
         syncSystemDesktopPicture(url)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "正在优化壁纸…"
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        let bar = NSProgressIndicator(frame: NSRect(x: 30, y: 60, width: 260, height: 16))
+        bar.isIndeterminate = false
+        bar.minValue = 0
+        bar.maxValue = 1
+        let label = NSTextField(labelWithString: "4K 视频优化成 1080p，只需一次…")
+        label.frame = NSRect(x: 30, y: 90, width: 260, height: 16)
+        label.alignment = .center
+        panel.contentView?.addSubview(label)
+        panel.contentView?.addSubview(bar)
+        panel.center()
+        optimizePanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        export.outputURL = cache
+        export.outputFileType = .mp4
+        export.shouldOptimizeForNetworkUse = true
+        let timer = Timer(timeInterval: 0.25, repeats: true) { _ in
+            bar.doubleValue = Double(export.progress)
+            label.stringValue = "优化中 \(Int(export.progress * 100))%，只需一次…"
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        export.exportAsynchronously {
+            DispatchQueue.main.async {
+                timer.invalidate()
+                self.optimizePanel?.close()
+                self.optimizePanel = nil
+                let playURL = export.status == .completed ? cache : url
+                self.windows.forEach { $0.show(url: playURL) }
+                self.setAllPaused(self.paused)
+                self.syncSystemDesktopPicture(playURL)
+            }
+        }
     }
     // 把系统桌面图片同步成壁纸首帧：切换应用/桌面时系统会先露出桌面图片，
     // 同步成首帧后露出的和视频画面一致，不再闪黑屏（借鉴 MotionWall 的做法）。
@@ -177,7 +259,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
-            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: CMTime(seconds: 0.1, preferredTimescale: 600))]) { _, image, _, _, _ in
                 guard let image else { return }
                 DispatchQueue.main.async {
                     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -204,7 +288,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func setDesktopPicture(_ url: URL) {
         for screen in NSScreen.screens {
-            try? NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [:])
+            try? NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [
+                .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue,
+                .allowClipping: true,
+            ])
         }
     }
     func setAllPaused(_ p: Bool) { windows.forEach { $0.setPaused(p) } }
