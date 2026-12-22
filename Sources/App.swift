@@ -267,7 +267,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("换个壁纸", isDirectory: true)
                     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let file = dir.appendingPathComponent("poster.jpg")
+                    // 每次用新文件名：系统按路径缓存桌面图片，同名覆盖菜单栏颜色不刷新
+                    let stamp = Int(Date().timeIntervalSince1970)
+                    let file = dir.appendingPathComponent("poster-\(stamp).jpg")
+                    if let old = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                        for name in old where name.hasPrefix("poster") && name != file.lastPathComponent {
+                            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                        }
+                    }
                     let rep = NSBitmapImageRep(cgImage: image)
                     if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) {
                         try? data.write(to: file)
@@ -348,12 +355,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bar.isIndeterminate = false
         bar.minValue = 0
         bar.maxValue = 1
-        alert.accessoryView = bar
+        let label = NSTextField(labelWithString: "准备下载…")
+        label.frame = NSRect(x: 0, y: 22, width: 260, height: 16)
+        label.alignment = .center
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 42))
+        box.addSubview(bar)
+        box.addSubview(label)
+        alert.accessoryView = box
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         // 先开始下载再弹窗，弹窗期间进度条照常刷新
-        downloader = UpdateDownloader(urls: info.downloads, progress: { value in
+        downloader = UpdateDownloader(urls: info.downloads, progress: { value, done, total, speed in
             bar.doubleValue = value
+            let mb = { (b: Int64) in String(format: "%.1f MB", Double(b) / 1_048_576) }
+            label.stringValue = String(format: "%d%% · %@ / %@ · %@/s",
+                                       Int(value * 100), mb(done), mb(total),
+                                       mb(Int64(speed)))
         }, completion: { [weak self] file in
             NSApp.stopModal()
             guard let self = self else { return }
@@ -504,13 +521,14 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
     // 多通道并行竞速：所有下载地址同时下，谁先下完用谁，其余取消。
     // 单通道排队时某个镜像慢就会一直卡在进度条开头。
     private var urls: [String]
-    private var progress: (Double) -> Void
+    private var progress: (Double, Int64, Int64, Double) -> Void
     private var completion: (URL?) -> Void
     private var session: URLSession?
     private var finished = false
     private var failures = 0
     private var bestProgress: Double = 0
-    init(urls: [String], progress: @escaping (Double) -> Void,
+    private var startTime = Date()
+    init(urls: [String], progress: @escaping (Double, Int64, Int64, Double) -> Void,
          completion: @escaping (URL?) -> Void) {
         self.urls = urls
         self.progress = progress
@@ -527,6 +545,7 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
             completion(nil); return
         }
         urls = valid.map { $0.absoluteString }
+        startTime = Date()
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
         self.session = session
         for url in valid {
@@ -540,7 +559,9 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate {
         let value = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         if value > bestProgress {
             bestProgress = value
-            progress(value)
+            let elapsed = max(Date().timeIntervalSince(startTime), 0.1)
+            progress(value, totalBytesWritten, totalBytesExpectedToWrite,
+                     Double(totalBytesWritten) / elapsed)
         }
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
