@@ -5,15 +5,11 @@ import AVFoundation
 let pinLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
 
 final class WallpaperWindow: NSWindow {
-    // 双播放器交叉淡化循环：AVPlayerLooper 在循环点会露出一帧黑屏闪一下，
-    // 改成视频快结束时第二个播放器从头播并淡入盖住第一个，循环点无黑帧。
-    // 两个视频层下面还垫一张视频首帧图，就算有空隙露出的也是首帧不是黑屏。
-    private var players: [AVPlayer] = []
-    private var playerLayers: [AVPlayerLayer] = []
-    private var activeIndex = 0
-    private var crossfading = false
-    private var durationSec: Double = 0
-    private var fadeSec: Double = 0.8
+    // 单播放器无缝循环（AVPlayerLooper，系统自带 gapless 循环，只用一个解码器）。
+    // 双播放器交叉淡化在核显上双解码接力会卡顿，已弃用。
+    // 视频层下面垫首帧图，就算循环点有空隙露出的也是首帧不是黑屏。
+    private var queuePlayer: AVQueuePlayer?
+    private var looper: AVPlayerLooper?
     private var timer: Timer?
     private var pausedFlag = false
     private var generation = 0
@@ -22,7 +18,6 @@ final class WallpaperWindow: NSWindow {
     private var lastTime: Double = -1
     private var stallTicks = 0
     private var lastRestart = Date.distantPast
-    private var nextPrerolled = false
     init(screen: NSScreen) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         level = pinLevel
@@ -37,7 +32,7 @@ final class WallpaperWindow: NSWindow {
     }
     deinit {
         timer?.invalidate()
-        players.forEach { $0.pause() }
+        queuePlayer?.pause()
     }
     func show(url: URL) {
         generation += 1
@@ -45,7 +40,6 @@ final class WallpaperWindow: NSWindow {
         currentURL = url
         lastTime = -1
         stallTicks = 0
-        nextPrerolled = false
         stopEngine()
         contentView?.subviews.forEach { $0.removeFromSuperview() }
         contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
@@ -68,38 +62,20 @@ final class WallpaperWindow: NSWindow {
                     if gen == self.generation { poster.contents = image }
                 }
             }
-            // 双播放器
-            for i in 0..<2 {
-                let item = AVPlayerItem(asset: asset)
-                let player = AVPlayer(playerItem: item)
-                player.isMuted = true
-                player.actionAtItemEnd = .pause
-                let layer = AVPlayerLayer(player: player)
-                layer.frame = bounds
-                layer.videoGravity = .resizeAspectFill
-                layer.backgroundColor = NSColor.clear.cgColor
-                layer.opacity = i == 0 ? 1 : 0
-                contentView!.layer?.addSublayer(layer)
-                players.append(player)
-                playerLayers.append(layer)
-                NotificationCenter.default.addObserver(
-                    self, selector: #selector(itemEnded(_:)),
-                    name: .AVPlayerItemDidPlayToEndTime, object: item)
-            }
-            activeIndex = 0
-            crossfading = false
-            asset.loadValuesAsynchronously(forKeys: ["duration"]) {
-                DispatchQueue.main.async {
-                    guard gen == self.generation else { return }
-                    let seconds = CMTimeGetSeconds(asset.duration)
-                    if seconds.isFinite && seconds > 0 {
-                        self.durationSec = seconds
-                        self.fadeSec = min(0.8, max(0.15, seconds / 5))
-                    }
-                }
-            }
-            if !pausedFlag { players[0].play() }
-            let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
+            // 单播放器无缝循环
+            let item = AVPlayerItem(asset: asset)
+            let player = AVQueuePlayer(playerItem: item)
+            player.isMuted = true
+            player.actionAtItemEnd = .advance
+            looper = AVPlayerLooper(player: player, templateItem: item)
+            queuePlayer = player
+            let layer = AVPlayerLayer(player: player)
+            layer.frame = bounds
+            layer.videoGravity = .resizeAspectFill
+            layer.backgroundColor = NSColor.clear.cgColor
+            contentView!.layer?.addSublayer(layer)
+            if !pausedFlag { player.play() }
+            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if let img = NSImage(contentsOf: url) {
@@ -110,115 +86,37 @@ final class WallpaperWindow: NSWindow {
     }
     private func stopEngine() {
         timer?.invalidate(); timer = nil
-        for player in players {
-            player.pause()
-            if let item = player.currentItem {
-                NotificationCenter.default.removeObserver(
-                    self, name: .AVPlayerItemDidPlayToEndTime, object: item)
-            }
-            player.replaceCurrentItem(with: nil)
-        }
-        players = []
-        playerLayers = []
-        durationSec = 0
-        crossfading = false
+        looper?.disableLooping()
+        looper = nil
+        queuePlayer?.pause()
+        queuePlayer?.removeAllItems()
+        queuePlayer = nil
     }
     private func tick() {
-        guard !pausedFlag, players.count == 2 else { return }
-        let player = players[activeIndex]
+        // 看门狗：没暂停却不动（静态壁纸）就拉起来；拉不起来就重建引擎
+        guard !pausedFlag, let player = queuePlayer else { return }
+        if player.rate == 0 { player.play() }
         let now = CMTimeGetSeconds(player.currentTime())
         guard now.isFinite else { return }
-        // 看门狗：没暂停却不动（静态壁纸）就拉起来；拉不起来就重建播放引擎
-        if !crossfading {
-            if player.rate == 0 {
-                if durationSec == 0 || now < durationSec - 0.2 { player.play() }
-            }
-            if abs(now - lastTime) < 0.001 {
-                stallTicks += 1
-                if stallTicks > 60, Date().timeIntervalSince(lastRestart) > 10,
-                   let url = currentURL {
-                    lastRestart = Date()
-                    stallTicks = 0
-                    show(url: url)
-                    return
-                }
-            } else {
+        if abs(now - lastTime) < 0.001 {
+            stallTicks += 1
+            if stallTicks > 12, Date().timeIntervalSince(lastRestart) > 10,
+               let url = currentURL {
+                lastRestart = Date()
                 stallTicks = 0
+                show(url: url)
             }
-            lastTime = now
+        } else {
+            stallTicks = 0
         }
-        guard !crossfading, durationSec > 0 else { return }
-        // 提前 3 秒预热下一个播放器，循环接力时首帧已就绪，不卡顿
-        if durationSec - now <= fadeSec + 3, !nextPrerolled {
-            nextPrerolled = true
-            players[1 - activeIndex].preroll(atRate: 1) { _ in }
-        }
-        if durationSec - now <= fadeSec + 0.05 {
-            startCrossfade()
-        }
-    }
-    private func startCrossfade() {
-        crossfading = true
-        let gen = generation
-        let oldIndex = activeIndex
-        let nextIndex = 1 - activeIndex
-        let nextPlayer = players[nextIndex]
-        let nextLayer = playerLayers[nextIndex]
-        let oldLayer = playerLayers[oldIndex]
-        // 下一层放在旧层下面先播起来，再把旧层淡出露出它。
-        // 不能把没准备好首帧的播放层淡入盖在上面：那种层渲染出来是黑的，
-        // 播完就会黑屏。旧层淡出时下面就算还没出帧，露出的也是首帧垫底图。
-        nextLayer.removeFromSuperlayer()
-        contentView?.layer?.insertSublayer(nextLayer, below: oldLayer)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        nextLayer.opacity = 1
-        oldLayer.opacity = 1
-        CATransaction.commit()
-        nextPlayer.play()
-        // 等新画面真正出帧再淡出旧画面，没出帧就淡出会露出静止首帧卡一会儿
-        let deadline = Date().addingTimeInterval(fadeSec)
-        func fadeOutOld() {
-            guard gen == self.generation, self.players.count == 2 else { return }
-            if !nextLayer.isReadyForDisplay, Date() < deadline {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { fadeOutOld() }
-                return
-            }
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(self.fadeSec)
-        CATransaction.setCompletionBlock { [weak self] in
-            guard let self = self, gen == self.generation, self.players.count == 2 else { return }
-            let oldPlayer = self.players[oldIndex]
-            oldPlayer.pause()
-            oldPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                // 预热下一轮的首帧，轮到它播时立刻有画面
-                oldPlayer.preroll(atRate: 1) { _ in }
-            }
-            self.activeIndex = nextIndex
-            self.crossfading = false
-            self.nextPrerolled = false
-        }
-            oldLayer.opacity = 0
-            CATransaction.commit()
-        }
-        fadeOutOld()
-    }
-    @objc private func itemEnded(_ note: Notification) {
-        // 兜底：正常情况交叉淡化先发生；若某层播到结尾还没切走，直接从头播，
-        // 垫底首帧图保证这一瞬间露出的不是黑屏。
-        guard !crossfading, players.count == 2,
-              let item = note.object as? AVPlayerItem,
-              item === players[activeIndex].currentItem else { return }
-        players[activeIndex].seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-        if !pausedFlag { players[activeIndex].play() }
+        lastTime = now
     }
     func setPaused(_ p: Bool) {
         pausedFlag = p
         if p {
-            players.forEach { $0.pause() }
-        } else if players.count == 2 {
-            players[activeIndex].play()
-            if crossfading { players[1 - activeIndex].play() }
+            queuePlayer?.pause()
+        } else {
+            queuePlayer?.play()
         }
     }
 }
@@ -486,11 +384,15 @@ struct UpdateInfo {
 }
 
 enum Updater {
-    static let noteURLs = [
-        "https://gh-proxy.com/https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json",
-        "https://cdn.jsdelivr.net/gh/Xiasiyu123/desktop-beautify@main/update-notes.json",
-        "https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json",
-    ]
+    // 带时间戳绕开各通道缓存，否则会拿到旧版更新说明和旧下载通道
+    static var noteURLs: [String] {
+        let t = Int(Date().timeIntervalSince1970)
+        return [
+            "https://gh-proxy.com/https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json?t=\(t)",
+            "https://cdn.jsdelivr.net/gh/Xiasiyu123/desktop-beautify@main/update-notes.json?t=\(t)",
+            "https://raw.githubusercontent.com/Xiasiyu123/desktop-beautify/main/update-notes.json?t=\(t)",
+        ]
+    }
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     }
