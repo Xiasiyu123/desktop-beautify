@@ -22,6 +22,7 @@ final class WallpaperWindow: NSWindow {
     private var lastTime: Double = -1
     private var stallTicks = 0
     private var lastRestart = Date.distantPast
+    private var nextPrerolled = false
     init(screen: NSScreen) {
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         level = pinLevel
@@ -44,6 +45,7 @@ final class WallpaperWindow: NSWindow {
         currentURL = url
         lastTime = -1
         stallTicks = 0
+        nextPrerolled = false
         stopEngine()
         contentView?.subviews.forEach { $0.removeFromSuperview() }
         contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
@@ -146,6 +148,11 @@ final class WallpaperWindow: NSWindow {
             lastTime = now
         }
         guard !crossfading, durationSec > 0 else { return }
+        // 提前 3 秒预热下一个播放器，循环接力时首帧已就绪，不卡顿
+        if durationSec - now <= fadeSec + 3, !nextPrerolled {
+            nextPrerolled = true
+            players[1 - activeIndex].preroll(atRate: 1) { _ in }
+        }
         if durationSec - now <= fadeSec + 0.05 {
             startCrossfade()
         }
@@ -169,8 +176,16 @@ final class WallpaperWindow: NSWindow {
         oldLayer.opacity = 1
         CATransaction.commit()
         nextPlayer.play()
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(fadeSec)
+        // 等新画面真正出帧再淡出旧画面，没出帧就淡出会露出静止首帧卡一会儿
+        let deadline = Date().addingTimeInterval(fadeSec)
+        func fadeOutOld() {
+            guard gen == self.generation, self.players.count == 2 else { return }
+            if !nextLayer.isReadyForDisplay, Date() < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { fadeOutOld() }
+                return
+            }
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(self.fadeSec)
         CATransaction.setCompletionBlock { [weak self] in
             guard let self = self, gen == self.generation, self.players.count == 2 else { return }
             let oldPlayer = self.players[oldIndex]
@@ -181,9 +196,12 @@ final class WallpaperWindow: NSWindow {
             }
             self.activeIndex = nextIndex
             self.crossfading = false
+            self.nextPrerolled = false
         }
-        oldLayer.opacity = 0
-        CATransaction.commit()
+            oldLayer.opacity = 0
+            CATransaction.commit()
+        }
+        fadeOutOld()
     }
     @objc private func itemEnded(_ note: Notification) {
         // 兜底：正常情况交叉淡化先发生；若某层播到结尾还没切走，直接从头播，
