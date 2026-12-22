@@ -12,8 +12,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.desktopbeautify.app
         PRODUCT_NAME: 换个壁纸
-        MARKETING_VERSION: "1.1.4"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.1.5"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSUIElement: YES
